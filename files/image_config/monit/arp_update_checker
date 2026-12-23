@@ -1,131 +1,76 @@
 #!/usr/bin/env python3
 
-"""
-arp_update_checker
+"""Report arp_update probes that outlive the worker's timeout.
 
-This script is intended to be run by Monit. It will write an alerting message into
-syslog if it finds arp_update stuck on arping, ndisc6, or a timeout-wrapped ping.
-Then it will attempt to restart arp_update script.
-
-The following is an example in Monit configuration file to show how Monit will run
-this script:
-
-check program arp_update_checker with path "/usr/bin/arp_update_checker" every 10 cycles
-    if status != 0 for 3 times within 3 cycles then alert repeat every 1 cycles
+Restarting the shell while a probe is still alive would orphan the probe
+and allow the next worker to launch another one.
 """
 
-import syslog
 import subprocess
 import sys
+import syslog
+from pathlib import Path
+from typing import NamedTuple
 
-TIMEOUT=5.0
+TIMEOUT = 5
+PROBES = ("arping", "ndisc6", "ping", "ping6")
 
-def log_info(message):
-    syslog.syslog(syslog.LOG_INFO, message)
 
-def log_warning(message):
-    syslog.syslog(syslog.LOG_WARNING, message)
+class Process(NamedTuple):
+    name: str
+    parent: int
+    elapsed: int
 
-def log_error(message):
-    syslog.syslog(syslog.LOG_ERR, message)
 
-def is_process_running(process_name):
-    """Return (True, pid) if a process with the given comm name is running, else (False, None)."""
-    try:
-        output = subprocess.check_output(["ps", "-C", process_name, "-o", "pid="])
-        pids = output.strip().decode('utf-8').split()
-        if not pids:
-            return False, None
-        return True, pids[0]
-    except subprocess.CalledProcessError:
-        return False, None
-
-def get_slow_children(parent_pid, timeout):
-    """Return (pid, elapsed seconds) for children older than timeout."""
-    try:
-        output = subprocess.check_output(["ps", "-o", "pid=,etimes=", "--ppid", parent_pid])
-    except subprocess.CalledProcessError:
-        # ps exits nonzero when the parent no longer has children.
-        return []
-
-    children = []
-    for line in output.decode().splitlines():
-        pid, etimes = line.split()
-        elapsed = int(etimes)
-        if elapsed > timeout:
-            children.append((pid, elapsed))
-    return children
-
-def snapshot_process_names():
-    """Map PID to COMMAND for all processes in one top snapshot."""
-    try:
-        output = subprocess.check_output(["top", "-b", "-n", "1", "-w", "512"])
-    except subprocess.CalledProcessError:
+def snapshot_processes():
+    # Keep ps output numeric: even requesting the comm column can cause
+    # procps to read /proc/<pid>/cmdline. Read kernel names directly instead.
+    names = ",".join(("arp_update", "timeout", *PROBES))
+    result = subprocess.run(
+        ["ps", "-C", names, "-o", "pid=,ppid=,etimes="],
+        capture_output=True, text=True, timeout=5,
+    )
+    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+        # No matching processes. Not every SWSS instance runs arp_update.
         return {}
+    result.check_returncode()
 
-    lines = iter(output.decode(errors="replace").splitlines())
-    for line in lines:
-        columns = line.split()
-        if "PID" in columns and "COMMAND" in columns:
-            break
-    else:
-        return {}
+    processes = {}
+    for line in result.stdout.splitlines():
+        pid, parent, elapsed = map(int, line.split())
+        try:
+            name = Path(f"/proc/{pid}/comm").read_text().strip()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # A short-lived probe exited after ps ran.
+        processes[pid] = Process(name, parent, elapsed)
+    return processes
 
-    pid_col = columns.index("PID")
-    name_col = columns.index("COMMAND")
-    names = {}
-    for line in lines:
-        fields = line.split(None, len(columns) - 1)
-        if len(fields) == len(columns) and fields[pid_col].isdigit():
-            names[fields[pid_col]] = fields[name_col].rstrip()
-    return names
-
-def is_arp_update_stuck(arp_update_pid, timeout=TIMEOUT):
-    """Check for a slow direct arping/ndisc6 or a slow ping under a slow timeout."""
-    slow_children = get_slow_children(arp_update_pid, timeout)
-    if not slow_children:
-        return False
-
-    names = snapshot_process_names()
-    timeout_pids = []
-    for pid, _elapsed in slow_children:
-        name = names.get(pid, "")
-        if "arping" in name or "ndisc6" in name:
-            return True
-        if name == "timeout":
-            timeout_pids.append(pid)
-
-    for timeout_pid in timeout_pids:
-        for pid, _ in get_slow_children(timeout_pid, timeout):
-            if "ping" in names.get(pid, ""):  # Includes ping6.
-                return True
-    return False
-
-def restart_arp_update():
-    """Restart the arp_update process."""
-    try:
-        log_info("patching arp_update...")
-        sed_regex="s/ping6cmd=\"ping6/ping6cmd=\"timeout 0.2 ping6/"
-        subprocess.check_call(["docker", "exec", "swss", "sed", "-i", "-s", sed_regex, "/usr/bin/arp_update"])
-        # restart arp_update to make sure changes are in effect
-        subprocess.check_call(["docker", "exec", "swss", "supervisorctl", "restart", "arp_update"])
-        log_info("arp_update process restarted successfully.")
-    except subprocess.CalledProcessError as e:
-        log_error(f"Failed to restart arp_update process: {e}")
-        sys.exit(1)
 
 def main():
-    """
-    This function will check if arp_update script is stuck and restart the script if needed.
-    """
-    running, arp_update_pid = is_process_running("arp_update")
-    if running:
-        if is_arp_update_stuck(arp_update_pid):
-            log_warning("arp_update process is stuck. Restarting...")
-            restart_arp_update()
-            sys.exit(1)
-    else:
-        log_warning("arp_update process is not running.")
+    try:
+        processes = snapshot_processes()
+    except (OSError, subprocess.SubprocessError, ValueError) as err:
+        syslog.syslog(syslog.LOG_ERR, f"Failed to check arp_update probes: {err}")
+        return 1
+
+    status = 0
+    for pid, probe in processes.items():
+        if probe.name not in PROBES or probe.elapsed <= TIMEOUT:
+            continue
+        worker_pid = probe.parent
+        parent = processes.get(worker_pid)
+        if parent and parent.name == "timeout":
+            if parent.elapsed <= TIMEOUT:
+                continue
+            worker_pid = parent.parent
+            parent = processes.get(worker_pid)
+        if parent and parent.name == "arp_update":
+            syslog.syslog(syslog.LOG_WARNING,
+                          f"arp_update (PID {worker_pid}): {probe.name} (PID {pid}) "
+                          f"still running after {probe.elapsed}s")
+            status = 1
+    return status
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -9,9 +9,10 @@ MISMATCH_LOOP_SCRIPT="$(mktemp)"
 DB_CALL_LOG="$(mktemp)"
 DB_KEY_LOG="$(mktemp)"
 LOGGER_LOG="$(mktemp)"
+PROBE_PID="$(mktemp)"
 MARKER_FILE="/tmp/arp-update-test-marker"
 rm -f "$MARKER_FILE"
-trap 'rm -f "${SOURCE_SCRIPT}" "${MISMATCH_LOOP_SCRIPT}" "${DB_CALL_LOG}" "${DB_KEY_LOG}" "${LOGGER_LOG}" "${MARKER_FILE}"' EXIT
+trap 'rm -f "${SOURCE_SCRIPT}" "${MISMATCH_LOOP_SCRIPT}" "${DB_CALL_LOG}" "${DB_KEY_LOG}" "${LOGGER_LOG}" "${PROBE_PID}" "${MARKER_FILE}"' EXIT
 
 # Load only the helper functions; the remainder of arp_update is an infinite loop.
 sed '/^while \/bin\/true; do$/,$d' "$SCRIPT" > "$SOURCE_SCRIPT"
@@ -34,7 +35,8 @@ logger() {
 }
 
 timeout() {
-    TIMEOUT_ARGS=("$@")
+    TIMEOUT_ARGS=("${@:1:3}")
+    PROBE_ARGS=("${@:4}")
 }
 
 sonic-db-cli() {
@@ -47,36 +49,46 @@ ip() {
     IP_ARGS=("$@")
 }
 
-arping() {
-    ARPING_ARGS=("$@")
-}
-
-ndisc6() {
-    NDISC6_ARGS=("$@")
-}
-
 TIMEOUT_ARGS=()
 run_ipv6_multicast_ping 0.2 "Ethernet 0"
-assert_eq "multicast interface remains one argument" "Ethernet 0" "${TIMEOUT_ARGS[3]}"
+assert_eq "multicast timeout" "--foreground --kill-after=1 0.2" "${TIMEOUT_ARGS[*]}"
+assert_eq "multicast interface remains one argument" "Ethernet 0" "${PROBE_ARGS[2]}"
 
-TIMEOUT_ARGS=()
-run_ipv6_multicast_ping 0.2 'Ethernet 0; touch /tmp/arp-update-test-marker'
+run_ipv6_multicast_ping 1 'Ethernet 0; touch /tmp/arp-update-test-marker'
+assert_eq "VLAN multicast timeout" "--foreground --kill-after=1 1" "${TIMEOUT_ARGS[*]}"
 assert_eq "multicast command preserves an untrusted interface" \
-    'Ethernet 0; touch /tmp/arp-update-test-marker' "${TIMEOUT_ARGS[3]}"
+    'Ethernet 0; touch /tmp/arp-update-test-marker' "${PROBE_ARGS[2]}"
 
-ARPING_ARGS=()
 run_arping_with_retry 'Ethernet 0; touch /tmp/arp-update-test-marker' '192.0.2.1; touch /tmp/arp-update-test-marker'
+assert_eq "arping timeout" "--foreground --kill-after=1 5" "${TIMEOUT_ARGS[*]}"
+assert_eq "arping probe" "arping" "${PROBE_ARGS[0]}"
 assert_eq "arping preserves the interface argument" \
-    'Ethernet 0; touch /tmp/arp-update-test-marker' "${ARPING_ARGS[6]}"
+    'Ethernet 0; touch /tmp/arp-update-test-marker' "${PROBE_ARGS[7]}"
 assert_eq "arping preserves the address argument" \
-    '192.0.2.1; touch /tmp/arp-update-test-marker' "${ARPING_ARGS[7]}"
+    '192.0.2.1; touch /tmp/arp-update-test-marker' "${PROBE_ARGS[8]}"
 
-NDISC6_ARGS=()
 run_ndisc6_with_retry 'Ethernet 0; touch /tmp/arp-update-test-marker' '2001:db8::1; touch /tmp/arp-update-test-marker'
+assert_eq "ndisc6 timeout" "--foreground --kill-after=1 5" "${TIMEOUT_ARGS[*]}"
+assert_eq "ndisc6 probe" "ndisc6" "${PROBE_ARGS[0]}"
 assert_eq "ndisc6 preserves the address argument" \
-    '2001:db8::1; touch /tmp/arp-update-test-marker' "${NDISC6_ARGS[4]}"
+    '2001:db8::1; touch /tmp/arp-update-test-marker' "${PROBE_ARGS[5]}"
 assert_eq "ndisc6 preserves the interface argument" \
-    'Ethernet 0; touch /tmp/arp-update-test-marker' "${NDISC6_ARGS[5]}"
+    'Ethernet 0; touch /tmp/arp-update-test-marker' "${PROBE_ARGS[6]}"
+
+(
+    unset -f timeout
+    start=$SECONDS
+    # shellcheck disable=SC2016  # The child shell must record its own PID.
+    if run_with_retry_cmd "stalled probe" 1 bash -c \
+        'trap "" TERM; echo "$$" > "$1"; exec sleep 10' _ "$PROBE_PID"; then
+        echo "FAIL: stalled probe reported success" >&2
+        exit 1
+    fi
+    if [[ ! -s "$PROBE_PID" || -e /proc/$(<"$PROBE_PID") || $((SECONDS - start)) -ge 10 ]]; then
+        echo "FAIL: stalled probe was not terminated and reaped before its natural exit" >&2
+        exit 1
+    fi
+)
 
 IP_ARGS=()
 flush_unsynced_neighbors "Vlan1000" "2001:db8::1 dev Vlan1000 FAILED"
@@ -119,6 +131,7 @@ SUBTYPE=""
 # shellcheck source=/dev/null
 source "$MISMATCH_LOOP_SCRIPT"
 assert_eq "non-DualToR IPv4 link-local neighbor is flushed" "169.254.1.1" "${IP_ARGS[2]}"
+assert_eq "mismatch probe timeout" "--foreground --kill-after=1 0.2" "${TIMEOUT_ARGS[*]}"
 assert_eq "non-DualToR IPv4 link-local mismatch is logged" \
     "-p warning MAC mismatch for 169.254.1.1 on Vlan1000 - kernel: 02:00:00:00:00:01, APPL_DB: 02:00:00:00:00:02" \
     "$(<"$LOGGER_LOG")"
